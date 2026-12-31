@@ -4,9 +4,13 @@ param([string] $Version, [string] $AssetDirectory, [switch] $NoPathUpdate)
 $ErrorActionPreference = 'Stop'
 $repo = 'https://github.com/eyecat/zcode-cli-packaging'
 if ($env:OS -ne 'Windows_NT') { throw 'Run install.ps1 on Windows.' }
-$architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-$architecture = $architecture.ToLowerInvariant().Replace('amd64', 'x64')
-if ($architecture -notin @('x64', 'arm64')) { throw "Unsupported CPU architecture: $architecture" }
+# The PowerShell process can report AMD64 under emulation on a Windows ARM64 host.
+$processor = Get-CimInstance -ClassName Win32_Processor -Property Architecture | Select-Object -First 1
+$architecture = switch ($processor.Architecture) {
+    9 { 'x64' }
+    12 { 'arm64' }
+    default { throw "Unsupported Windows processor architecture: $($processor.Architecture)" }
+}
 if (!$Version) {
     if ($AssetDirectory) { throw '-AssetDirectory requires -Version.' }
     $latest = & "$env:SystemRoot\System32\curl.exe" --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --head --output NUL --write-out '%{url_effective}' "$repo/releases/latest"

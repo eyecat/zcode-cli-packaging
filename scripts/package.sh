@@ -19,8 +19,18 @@ case $(uname -m) in
   x86_64|amd64) arch=x64 ;;
   *) fail 'Unsupported build CPU architecture.' ;;
 esac
-# Git Bash may run under x64 emulation on Windows ARM64.
-if [[ $os == win32 && ${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-}} == ARM64 ]]; then arch=arm64; fi
+if [[ $os == win32 ]]; then
+  # An emulated Git Bash can report x64 even on a native Windows ARM64 runner.
+  case ${ZCODE_PACKAGE_TARGET:-} in
+    win32-arm64) arch=arm64 ;;
+    win32-x64) arch=x64 ;;
+    '')
+      if [[ ${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-}} == ARM64 ]]; then arch=arm64; fi
+      ;;
+  esac
+fi
+[[ ${ZCODE_PACKAGE_TARGET:-$os-$arch} == "$os-$arch" ]] \
+  || fail "Requested target $ZCODE_PACKAGE_TARGET does not match $os-$arch."
 extension=tar.gz
 node_platform=$os
 keyring_target=$os-$arch

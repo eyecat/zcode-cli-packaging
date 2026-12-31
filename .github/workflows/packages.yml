@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           . ./upstream.lock
-          bash scripts/package.sh build
+          ZCODE_PACKAGE_TARGET="$TARGET" bash scripts/package.sh build
           asset=".zcode-work/artifacts/zcode-v$ZCODE_VERSION-$TARGET.$EXTENSION"
           test -s "$asset"
           test -s "$asset.sha256"
