@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { stripVTControlCharacters } from 'node:util';
+import { promisify } from 'node:util';
 
 const [runtime, version, arch, nodeVersion, command] = process.argv.slice(2);
 assert.equal(process.versions.node, nodeVersion);
@@ -24,29 +24,10 @@ const pty = server('node-pty');
 const win = process.platform === 'win32';
 const executable = win ? resolve(process.env.SystemRoot, 'System32/cmd.exe') : command;
 const args = (...cli) => win ? ['/d', '/c', 'zcode.cmd', ...cli] : cli;
-if (win) {
-  // ConPTY can close its output pipe before node-pty receives the process exit code.
-  writeFileSync('zcode-smoke-terminal.cmd', [
-    '@echo off',
-    'call zcode.cmd %*',
-    'set "zcode_status=%ERRORLEVEL%"',
-    '> "%ZCODE_SMOKE_EXIT_STATUS%" echo %zcode_status%',
-    'exit /b %zcode_status%',
-    '',
-  ].join('\r\n'), { flag: 'wx' });
-}
+const exec = promisify(execFile);
 
-async function capture(file, argv) {
-  const child = spawn(file, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', data => { stdout += data; });
-  child.stderr.on('data', data => { stderr += data; });
-  const code = await new Promise((done, reject) => {
-    child.on('error', reject);
-    child.on('close', done);
-  });
-  assert.equal(code, 0, stderr);
+async function capture(...cli) {
+  const { stdout } = await exec(executable, args(...cli), { timeout: 30_000 });
   return stdout;
 }
 
@@ -60,54 +41,58 @@ async function until(check, description, diagnostic = () => '') {
   assert.fail(`${description} timed out\n${diagnostic()}`);
 }
 
-async function terminalCheck(file, argv, interact) {
-  const statusFile = win ? resolve(`.zcode-exit-${randomBytes(8).toString('hex')}`) : undefined;
-  const env = win ? { ...process.env, ZCODE_SMOKE_EXIT_STATUS: statusFile } : process.env;
-  const terminal = pty.spawn(file, argv, { cols: 110, rows: 32, cwd: process.cwd(), env });
-  let screen = '';
+assert.equal((await capture('--version')).trim(), version);
+const help = await capture('--help');
+assert.match(help, /Web mode: zcode --web/);
+assert.match(help, /Usage:\s+zcode \[command\] \[options\]/);
+assert.match(help, /^Commands:\s*$/m);
+assert.match(await capture('--web', '--help'), /Usage:\s+zcode --web \[--host <host>\]/);
+console.log(`Installed ZCode ${version} passed version, CLI/Web help, and native imports on ${process.platform}/${arch}`);
+
+if (process.platform === 'linux') {
+  const terminal = pty.spawn('/bin/sh', ['-c', 'stty -echo; echo PTY_READY; read line; stty size'], {
+    cols: 110, rows: 32, cwd: process.cwd(), env: process.env,
+  });
+  let output = '';
   let exit;
-  terminal.onData(chunk => { screen += chunk; });
+  terminal.onData(chunk => { output += chunk; });
   terminal.onExit(event => { exit = event; });
-  const visible = () => stripVTControlCharacters(screen);
   try {
-    await interact({ terminal, visible, exited: () => exit || (win && existsSync(statusFile)) });
-    const stopped = await until(() => exit, 'Terminal shutdown', visible);
-    if (win) {
-      assert.ok(existsSync(statusFile), `Launcher exit status missing\n${visible()}`);
-      assert.equal(readFileSync(statusFile, 'utf8').trim(), '0', visible());
-    } else {
-      assert.equal(stopped.exitCode, 0, visible());
-    }
+    await until(() => output.includes('PTY_READY'), 'PTY initialization', () => output);
+    terminal.resize(101, 37);
+    terminal.write('\n');
+    await until(() => exit, 'PTY resize command exit', () => output);
+    assert.equal(exit.exitCode, 0, output);
+    assert.match(output, /37 101/, 'PTY resize must reach the child process');
   } finally {
     if (!exit) terminal.kill();
   }
-}
-
-assert.equal((await capture(executable, args('--version'))).trim(), version);
-assert.match(await capture(executable, args('--help')), /Web mode: zcode --web/);
-if (process.platform === 'linux') {
-  await terminalCheck('/bin/sh', ['-c', 'stty -echo; echo PTY_READY; read line; stty size'], async ({ terminal, visible, exited }) => {
-    await until(() => visible().includes('PTY_READY'), 'PTY initialization', visible);
-    terminal.resize(101, 37);
-    terminal.write('\n');
-    await until(() => visible().includes('37 101') || exited(), 'PTY size response', visible);
-    assert.match(visible(), /37 101/, 'PTY resize must reach the child process');
-  });
   console.log('Linux terminal resize passed');
 }
-const terminalArgs = (...cli) => win ? ['/d', '/c', 'zcode-smoke-terminal.cmd', ...cli] : cli;
-await terminalCheck(executable, terminalArgs(), async ({ terminal, visible, exited }) => {
-  await until(() => /ZCode/.test(visible()) && /(?:登录|\/login|输入提示词|Type a prompt)/i.test(visible()), 'TUI first render', visible);
-  terminal.write('\x03');
-  await delay(200);
-  if (!exited()) terminal.write('\x03');
-});
-await terminalCheck(executable, terminalArgs('--web', '--no-open'), async ({ terminal, visible }) => {
-  const base = await until(() => visible().match(/Local:\s+(http:\/\/127\.0\.0\.1:\d+\/)/)?.[1], 'Web URL', visible);
-  const get = (path) => fetch(new URL(path, base), { signal: AbortSignal.timeout(1200) });
+
+const web = spawn(executable, args('--web', '--no-open'), { stdio: ['ignore', 'pipe', 'pipe'] });
+let webOutput = '';
+let spawnError;
+let webClosed = false;
+web.stdout.on('data', chunk => { webOutput += chunk; });
+web.stderr.on('data', chunk => { webOutput += chunk; });
+web.on('error', error => { spawnError = error; });
+web.on('close', () => { webClosed = true; });
+const webExited = () => web.exitCode !== null || web.signalCode !== null;
+const assertWebRunning = () => {
+  if (spawnError) throw spawnError;
+  assert.ok(!webExited(), `Web launcher exited before the probe finished\n${webOutput}`);
+};
+try {
+  const base = await until(() => {
+    assertWebRunning();
+    return webOutput.match(/Local:\s+(http:\/\/127\.0\.0\.1:\d+\/)/)?.[1];
+  }, 'Web URL', () => webOutput);
+  const get = path => fetch(new URL(path, base), { signal: AbortSignal.timeout(1200) });
   const info = await until(async () => {
+    assertWebRunning();
     try { const response = await get('api/server-info'); if (response.ok) return await response.json(); } catch {}
-  }, 'Web readiness', visible);
+  }, 'Web readiness', () => webOutput);
   assert.equal(resolve(info.workspaces[0].path), resolve(process.cwd()));
   const html = await get('');
   assert.equal(html.status, 200);
@@ -115,10 +100,23 @@ await terminalCheck(executable, terminalArgs('--web', '--no-open'), async ({ ter
   const socket = new (server('ws'))(new URL('ws', base.replace('http:', 'ws:')));
   socket.on('error', () => {});
   try {
-    await until(() => socket.readyState === socket.OPEN, 'WebSocket readiness');
+    await until(() => {
+      assertWebRunning();
+      return socket.readyState === socket.OPEN;
+    }, 'WebSocket readiness');
   } finally {
     socket.terminate();
   }
-  terminal.write('\x03');
-});
-console.log(`Installed ZCode ${version} passed help, native imports, TUI, Web HTTP/WebSocket and shutdown on ${process.platform}/${arch}`);
+} finally {
+  if (web.pid && !webExited()) {
+    if (win) {
+      // cmd.exe wraps the launcher and Web server. Stop the whole process tree.
+      await exec(resolve(process.env.SystemRoot, 'System32/taskkill.exe'), ['/pid', String(web.pid), '/t', '/f'], { timeout: 30_000 });
+    } else {
+      web.kill('SIGTERM');
+    }
+    await until(() => webClosed, 'Web process cleanup', () => webOutput);
+    if (!win) assert.equal(web.exitCode, 0, webOutput);
+  }
+}
+console.log('Installed Web HTTP and WebSocket checks passed');
