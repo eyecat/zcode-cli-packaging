@@ -171,8 +171,9 @@ build() {
     [[ $(isolated node -p 'require("./package.json").version') == "$ZCODE_VERSION" ]] \
       || fail 'Public checkout package.json version differs from the source lock.'
     isolated node scripts/check-workspace-freshness.mjs --no-fetch
-    note 'Running pnpm install --frozen-lockfile'
-    isolated pnpm install --frozen-lockfile --store-dir "$work/store"
+    # pnpm 10 can race while copying built dependencies into nested hoisted locations.
+    note 'Running pnpm install --frozen-lockfile --child-concurrency=1'
+    isolated pnpm install --frozen-lockfile --child-concurrency=1 --store-dir "$work/store"
     # The TUI asset collector requires this package's runtime emit, which has no build script.
     note 'Running pnpm exec tsc -b packages/shared --force'
     isolated pnpm exec tsc -b packages/shared --force
