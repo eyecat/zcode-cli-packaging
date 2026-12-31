@@ -28,7 +28,8 @@ if [[ $os == win32 ]]; then
   extension=zip
   node_platform=win
   keyring_target+=-msvc
-  windows_tar="$(cygpath -u "${SYSTEMROOT:-C:\Windows}")/System32/tar.exe"
+  windows_system_dir="$(cygpath -u "${SYSTEMROOT:-C:\Windows}")/System32"
+  windows_tar="$windows_system_dir/tar.exe"
 elif [[ $os == linux ]]; then
   keyring_target+=-gnu
 fi
@@ -185,7 +186,10 @@ build() {
       isolated pnpm --filter '@zcode/cli...' build
       isolated pnpm --filter @zcode/server build
       isolated pnpm --filter @zcode/web build
-      isolated pnpm build:zcode --skip-build --base-url https://example.invalid/zcode/ --out-dir "$stage/upstream"
+      # Node resolves archive paths to drive-letter paths. Use Windows bsdtar for
+      # upstream's bare tar call because Git Bash's GNU tar treats the drive as a remote host.
+      PATH="$windows_system_dir:$PATH" isolated pnpm build:zcode --skip-build \
+        --base-url https://example.invalid/zcode/ --out-dir "$stage/upstream"
     else
       isolated /usr/bin/env TMPDIR=. TSX_DISABLE_CACHE=1 \
         pnpm build:zcode --base-url https://example.invalid/zcode/ --out-dir "$stage/upstream"
