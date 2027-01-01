@@ -1,0 +1,127 @@
+name: ZCode packages
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  preflight:
+    name: Validate source lock and release tag
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          persist-credentials: false
+      - name: Validate pushed tag
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          . ./upstream.lock
+          if [[ ${GITHUB_REF_NAME#v} != "$ZCODE_VERSION" ]]; then
+            printf 'Tag %s must match the locked version %s\n' "$GITHUB_REF_NAME" "$ZCODE_VERSION" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            printf 'The tagged commit must already be merged into origin/main.\n' >&2
+            exit 1
+          fi
+
+  build:
+    name: ${{ matrix.target }}
+    needs: preflight
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, arch: arm64, runner: macos-15, extension: tar.gz }
+          - { target: darwin-x64, arch: x64, runner: macos-15-intel, extension: tar.gz }
+          - { target: linux-arm64, arch: arm64, runner: ubuntu-22.04-arm, extension: tar.gz }
+          - { target: linux-x64, arch: x64, runner: ubuntu-22.04, extension: tar.gz }
+          - { target: win32-arm64, arch: arm64, runner: windows-11-arm, extension: zip }
+          - { target: win32-x64, arch: x64, runner: windows-2025, extension: zip }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build locked upstream
+        env:
+          TARGET: ${{ matrix.target }}
+          EXTENSION: ${{ matrix.extension }}
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.longpaths
+          GIT_CONFIG_VALUE_0: 'true'
+        run: |
+          set -euo pipefail
+          . ./upstream.lock
+          ZCODE_PACKAGE_TARGET="$TARGET" bash scripts/package.sh build
+          asset=".zcode-work/artifacts/zcode-v$ZCODE_VERSION-$TARGET.$EXTENSION"
+          test -s "$asset"
+          test -s "$asset.sha256"
+      - name: Install and smoke-test the package
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: bash scripts/ci-smoke.sh "$TARGET_ARCH"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-${{ matrix.target }}
+          path: .zcode-work/artifacts/zcode-*
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish tested packages
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: package-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify and publish one complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . ./upstream.lock
+          tag="$GITHUB_REF_NAME"
+          test "${tag#v}" = "$ZCODE_VERSION"
+          files=()
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
+            extension=tar.gz
+            if [[ $target == win32-* ]]; then extension=zip; fi
+            asset="release-assets/zcode-v$ZCODE_VERSION-$target.$extension"
+            test -s "$asset"
+            expected=$(cat "$asset.sha256")
+            test "${#expected}" = 64
+            printf '%s  %s\n' "$expected" "$asset" | sha256sum --check --strict
+            files+=("$asset" "$asset.sha256")
+          done
+          gh release create "$tag" --verify-tag --title "ZCode CLI $ZCODE_VERSION" \
+            --notes "Self-contained packages built from $ZCODE_REPO commit $ZCODE_COMMIT on native runners." \
+            "${files[@]}" install.sh install.ps1
